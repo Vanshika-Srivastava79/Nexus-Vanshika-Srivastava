@@ -1,89 +1,622 @@
-# NEXUS — reliability platform (demo build)
+# NEXUS — Reliability Platform
 
-A single-machine model of NEXUS: accepts jobs, dispatches them to simulated
-workers, retries with backoff, dead-letters what can't recover, restarts
-crashed workers with a limited budget, manages release rollback, and detects
-cache/source disagreement. Spring Boot, H2 file-mode database (no external
-DB server, no cloud, no network calls at runtime).
+NEXUS is a reliability-focused job processing platform.
 
-## Start
+It accepts background jobs, assigns them to workers, and keeps track of what happens when something goes wrong.
 
-**Needs:** Java 17+, Maven. **Needs internet the first time only**, to
-download Spring Boot dependencies (~100MB from Maven Central) — after that
-first build it runs fully offline. If the reviewer's machine has no internet
-and no cached `.m2` repository, say so up front; this is the one external
-dependency in an otherwise fully local build.
+The main idea is simple:
 
+> **NEXUS is not only about processing jobs. It is about handling failures safely, recovering from them, and making the system state visible to the operator.**
+
+The platform demonstrates worker failures, retries and recovery, duplicate-job detection, release degradation and rollback, cache/source consistency checks, dependency failures, backlog handling, and rate-limited recovery.
+
+### Tech Stack
+
+- Java 17
+- Spring Boot
+- Spring Data JPA / Hibernate
+- H2 file-based database
+- HTML
+- CSS
+- JavaScript
+- Maven
+
+The application runs locally and does not require an external database or cloud service.
+
+---
+
+# System Architecture
+
+```text
+                         ┌──────────────────────┐
+                         │      Operator        │
+                         │      / Reviewer      │
+                         └──────────┬───────────┘
+                                    │
+                                    ▼
+                         ┌──────────────────────┐
+                         │   Web Dashboard      │
+                         │   HTML / CSS / JS    │
+                         └──────────┬───────────┘
+                                    │ HTTP
+                                    ▼
+                    ┌───────────────────────────────┐
+                    │       Spring Boot API         │
+                    │        Controllers            │
+                    └──────────────┬────────────────┘
+                                   │
+             ┌─────────────────────┼─────────────────────┐
+             │                     │                     │
+             ▼                     ▼                     ▼
+      ┌─────────────┐      ┌─────────────┐      ┌──────────────┐
+      │ Job Service │      │   Worker    │      │   Release    │
+      │             │      │   Manager   │      │   Service    │
+      └──────┬──────┘      └──────┬──────┘      └──────┬───────┘
+             │                    │                    │
+             │                    ▼                    │
+             │             ┌─────────────┐             │
+             │             │   Workers   │             │
+             │             │ W1 W2 W3   │             │
+             │             └──────┬──────┘             │
+             │                    │                    │
+             └────────────────────┼────────────────────┘
+                                  │
+                    ┌─────────────┴─────────────┐
+                    │                           │
+                    ▼                           ▼
+             ┌──────────────┐          ┌─────────────────┐
+             │  Recovery    │          │   Consistency   │
+             │   Service    │          │    Service      │
+             └──────┬───────┘          └────────┬────────┘
+                    │                           │
+                    ▼                           ▼
+             ┌─────────────────┐         ┌──────────────┐
+             │ Backlog / Queue │         │ Source/Cache │
+             │ Rate-Limited    │         │  Monitoring  │
+             │ Recovery        │         └──────────────┘
+             └─────────────────┘
+
+                    All important events
+                            │
+                            ▼
+                    ┌───────────────┐
+                    │ Event Service │
+                    │ Audit Timeline│
+                    └───────┬───────┘
+                            │
+                            ▼
+                    ┌───────────────┐
+                    │ H2 Database   │
+                    │ JPA/Hibernate │
+                    └───────────────┘
 ```
+
+### How it works
+
+1. The operator uses the web dashboard.
+2. The frontend sends requests to the Spring Boot REST API.
+3. Controllers pass those requests to the appropriate service.
+4. `JobService` manages jobs.
+5. `WorkerManager` manages the worker fleet and worker failures.
+6. `ReleaseService` handles releases and rollback.
+7. `ConsistencyService` checks source data against cached data.
+8. `RecoveryService` handles controlled recovery and backlog processing.
+9. `EventService` records important events in the timeline.
+10. JPA/Hibernate stores the application state in the H2 database.
+
+The main reliability flow is:
+
+```text
+Failure
+   ↓
+Detection
+   ↓
+State Change
+   ↓
+Recovery / Degradation
+   ↓
+Event Recorded
+   ↓
+Visible to Operator
+```
+
+---
+
+# 1. Start
+
+## Requirements
+
+- Java 17+
+- Maven
+
+The first build may need internet access so Maven can download the Spring Boot dependencies from Maven Central.
+
+After the dependencies are downloaded, the application runs locally without an external database, cloud service, or runtime network dependency.
+
+## Run
+
+From the project root:
+
+```bash
 cd nexus
 mvn spring-boot:run
 ```
 
-Success looks like: logs ending in `Started NexusApplication` and a line
-from Spring showing it's listening on port 8080. First boot creates
-`nexus-db.mv.db` in the project folder — that file is where all state lives,
-and it's what survives a restart.
+A successful startup should end with something similar to:
 
-Open **http://localhost:8080** in a browser.
-
-## Use
-
-The dashboard polls itself every 3 seconds — you don't need to refresh
-anything by hand.
-
-**Submit a job** (there's no button for this — use curl or any HTTP client):
-
-```
-curl -X POST http://localhost:8080/api/jobs \
-  -H "Content-Type: application/json" \
-  -d '{"type":"PROCESS_ORDER","payload":"{\"orderId\":123}"}'
+```text
+Started NexusApplication
 ```
 
-Watch panel **01 / Job Backlog**: the count under "Queued" ticks up, then
-within ~1s moves to "Processing," then to "Completed." Panel **06 / Timeline**
-shows the same story as human-readable log lines underneath.
+The application runs on:
 
-For a faster demo with more visible motion, click **11. Create Backlog** in
-the Failure Controls panel and watch 50 jobs move through the pipeline at
-once.
+```text
+http://localhost:8080
+```
 
-## Break
+Open that address in your browser.
 
-Every failure below is a button in **05 / Failure Controls** — click, then
-watch the panel named alongside it.
+On first startup, the H2 file database is created in the project directory. The database stores the application state and allows relevant state to survive a restart.
 
-| # | Button | What it does | Watch |
-|---|---|---|---|
-| 1 | Kill Worker | Kills a worker mid-job | Panel 02 — worker flips to CRASHED, restarts after backoff, restart counter (`↺ n/5`) increments |
-| 3/4 | Set Failure Mode → CRASH_ON_START / SLOW | Worker fails every time it starts, or runs but slowly | Panel 02 — repeated restarts climbing toward `5/5`, then OUT_OF_SERVICE; or a SLOW badge with backlog growing in panel 01 |
-| 5 | Duplicate Job | Resubmits a job that's already done | Panel 01 "Duplicates" count increments; panel 06 shows `DUPLICATE_DETECTED`, no reprocessing |
-| 6 | Deploy Bad Release | Pushes `v2-bad`, starts a 60s watch window, deliberately crashes worker-2 | Panel 03 flips WATCHING → DEGRADED; a Rollback button appears |
-| — | Rollback (appears on a degraded release) | One click, reverts all workers to the previous version | Panel 03 flips to ROLLED_BACK; panel 02 worker versions revert |
-| 8 | Cache Mismatch | Sets the cached value to disagree with the source | Panel 04 shows MISMATCH, then auto-repairs within ~30s (`auto-repairs: 1/3`) |
-| 9 | Stale Cache | Back-dates the cache timestamp past its 5-minute limit | Panel 04 shows STALE, cache age in red |
-| 10 | Dep Down / Restore | Simulates the source system being unreachable | Panel 04 shows DEGRADED, system banner turns amber; click again to restore |
-| 11 | Create Backlog | Bulk-creates jobs | Panel 01 queue spikes, drains back down |
-| 12 | Rate-Limited Recovery | Drains the backlog at a capped rate instead of all at once | Panel 01 queue count falls steadily rather than instantly |
+---
 
-**Platform crash survival (not a button — do this one yourself):** stop the
-process (Ctrl+C or `kill`) while jobs are mid-flight, then run
-`mvn spring-boot:run` again. Nothing needs cleaning up. On the next boot the
-timeline will show `JOB_INTERRUPTED` events for anything that was
-`PROCESSING` when it stopped, and those jobs land back in the queue instead
-of vanishing.
+# 2. Use
 
-## Look
+The dashboard is the main operator interface.
 
-The dashboard is the operator view — one screen, no login. Top to bottom:
+It automatically refreshes its information, so the reviewer does not need to manually refresh the page.
 
-1. **Incident banner** — the platform's own plain-English verdict
-   (Operational / Degraded / Critical). Read this first.
-2. **01 Job Backlog** — what's waiting, running, done, or stuck.
-3. **02 Worker Fleet** — each worker's state, version, and restart budget used.
-4. **03 Software Releases** — current version, its watch status, rollback if needed.
-5. **04 Inventory & Cache Freshness** — one tracked fact, source vs. cache, and its age.
-6. **05 Failure Controls** — the break-it buttons above.
-7. **06 Timeline** — the full "what happened and why," newest first.
+## Submit a Job
 
-If the banner says something's wrong, panel 06 will say when and why within
-the last few lines — that's the fastest way to a first guess.
+A job can be submitted through the REST API.
+
+Example:
+
+```bash
+curl -X POST http://localhost:8080/api/jobs ^
+-H "Content-Type: application/json" ^
+-d "{\"type\":\"PROCESS_ORDER\",\"payload\":\"{\\\"orderId\\\":123}\"}"
+```
+
+The basic flow is:
+
+```text
+Job Submitted
+     ↓
+Queued
+     ↓
+Picked by Worker
+     ↓
+Processing
+     ↓
+Completed
+```
+
+On the dashboard:
+
+- **01 / Job Backlog** shows the job moving through the system.
+- **02 / Worker Fleet** shows which worker is processing it.
+- **06 / Timeline** records the important events.
+
+For a faster demonstration, use **Create Backlog** in the Failure Controls section. This creates multiple jobs so the movement through the system is easier to see.
+
+---
+
+# 3. Break — Failure Demonstrations
+
+NEXUS contains controls that allow the reviewer to deliberately create failures and observe how the platform responds.
+
+All of these controls are available in:
+
+**05 / Failure Controls**
+
+---
+
+## 1. Kill Worker
+
+Simulates an unexpected worker failure while the worker is processing work.
+
+### What happens
+
+```text
+Worker Processing
+       ↓
+Worker Fails
+       ↓
+Failure Detected
+       ↓
+Worker Restart
+       ↓
+Recovery
+```
+
+### Watch
+
+**02 / Worker Fleet**
+
+The worker changes state, restarts after backoff, and its restart counter increases.
+
+The **06 / Timeline** also records the failure and recovery events.
+
+---
+
+## 2. Set Failure Mode
+
+Workers can be placed into different modes:
+
+```text
+NORMAL
+SLOW
+CRASH
+CRASH_ON_START
+```
+
+### NORMAL
+
+Normal processing.
+
+### SLOW
+
+The worker processes jobs more slowly.
+
+This can be used to show how slower workers affect the backlog.
+
+### CRASH
+
+The worker deliberately crashes.
+
+### CRASH_ON_START
+
+The worker crashes whenever it starts.
+
+This can demonstrate repeated restart attempts and the restart limit.
+
+### Watch
+
+**02 / Worker Fleet**
+
+For repeated failures, the restart count increases toward the allowed limit. If the worker cannot recover within that limit, it can become unavailable.
+
+---
+
+## 3. Duplicate Job
+
+This simulates the same job being delivered again.
+
+Normally:
+
+```text
+Job 101
+   ↓
+Worker
+   ↓
+Processed
+```
+
+A duplicate delivery could look like:
+
+```text
+Job 101
+   ↓
+Job 101 again
+```
+
+NEXUS detects the duplicate instead of creating a second piece of work.
+
+### Watch
+
+- Duplicate count in **01 / Job Backlog**
+- `DUPLICATE_DETECTED` in **06 / Timeline**
+- No second processing of the same work
+
+---
+
+## 4. Deploy Bad Release
+
+This simulates deploying a faulty release.
+
+The control:
+
+- deploys `v2-bad`
+- starts a release watch/probation period
+- deliberately causes a worker failure
+
+### Watch
+
+**03 / Software Releases**
+
+The release can move from:
+
+```text
+WATCHING
+   ↓
+DEGRADED
+```
+
+If the release becomes degraded, a rollback option becomes available.
+
+---
+
+## 5. Rollback
+
+Rollback is available after a release becomes degraded.
+
+It returns the workers to the previous release version.
+
+### Watch
+
+- **03 / Software Releases**
+- **02 / Worker Fleet**
+- **06 / Timeline**
+
+The release should show that it was rolled back.
+
+---
+
+## 6. Cache Mismatch
+
+NEXUS tracks a simple source value and cached value.
+
+Example:
+
+```text
+Source = 50
+Cache  = 52
+```
+
+The values disagree, so the system detects:
+
+```text
+MISMATCH
+```
+
+NEXUS can automatically repair the cache using the source value as the authoritative value.
+
+```text
+Source = 50
+Cache  = 52
+
+      ↓ Auto Repair
+
+Source = 50
+Cache  = 50
+```
+
+### Watch
+
+**04 / Inventory & Cache Freshness**
+
+You can also see the repair information and related events in the timeline.
+
+---
+
+## 7. Stale Cache
+
+A cache can also be considered unsafe if it is too old, even when its value is correct.
+
+For example:
+
+```text
+Cache Age = 8 minutes
+Maximum Age = 5 minutes
+```
+
+NEXUS marks the cache as:
+
+```text
+STALE
+```
+
+### Watch
+
+**04 / Inventory & Cache Freshness**
+
+The cache age and stale state are shown on the dashboard.
+
+---
+
+## 8. Dependency Down / Restore
+
+This simulates the source inventory dependency becoming unavailable.
+
+Click:
+
+**Dep Down**
+
+The system should not pretend everything is healthy.
+
+Instead:
+
+```text
+Dependency Unavailable
+          ↓
+       DEGRADED
+```
+
+The dashboard shows the degraded state.
+
+Click the restore control to bring the dependency back.
+
+### Watch
+
+- System status/banner
+- **04 / Inventory & Cache Freshness**
+- **06 / Timeline**
+
+---
+
+## 9. Create Backlog
+
+Creates a larger number of jobs at once.
+
+This simulates a situation where work arrives faster than workers can process it.
+
+```text
+Many Jobs
+    ↓
+Queue
+    ↓
+Backlog
+```
+
+### Watch
+
+**01 / Job Backlog**
+
+The queued job count increases and then gradually decreases as workers process the jobs.
+
+---
+
+## 10. Rate-Limited Recovery
+
+After a backlog has been created, recovery can be started at a controlled rate.
+
+The goal is to avoid processing everything at once and creating another load spike.
+
+```text
+Large Backlog
+      ↓
+Controlled Recovery
+      ↓
+Fixed Processing Rate
+      ↓
+Backlog Gradually Decreases
+```
+
+### Watch
+
+**01 / Job Backlog**
+
+The queue should decrease steadily instead of disappearing immediately.
+
+---
+
+# 4. Platform Restart / Crash Recovery
+
+This is not a dashboard button.
+
+To test platform restart recovery:
+
+1. Start NEXUS.
+2. Let some jobs enter `PROCESSING`.
+3. Stop the application using `Ctrl+C`.
+4. Start it again:
+
+```bash
+mvn spring-boot:run
+```
+
+NEXUS checks the jobs that were processing when the application stopped.
+
+Jobs that were interrupted are recorded as interrupted and returned to the queue instead of simply disappearing.
+
+The timeline records the corresponding events.
+
+---
+
+# 5. Look — Operator Dashboard
+
+The dashboard is designed as the main control room for NEXUS.
+
+The important sections are:
+
+### System / Incident Banner
+
+Shows the current high-level state:
+
+```text
+Operational
+Degraded
+Critical
+```
+
+This is the first thing to check.
+
+### 01 / Job Backlog
+
+Shows:
+
+- queued jobs
+- processing jobs
+- completed jobs
+- backlog
+
+### 02 / Worker Fleet
+
+Shows:
+
+- worker state
+- worker version
+- restart information
+- failure/recovery state
+
+### 03 / Software Releases
+
+Shows:
+
+- current release
+- release state
+- watch/probation status
+- rollback when required
+
+### 04 / Inventory & Cache Freshness
+
+Shows:
+
+- source value
+- cached value
+- consistency state
+- cache age
+- dependency state
+
+### 05 / Failure Controls
+
+Contains the controls used to deliberately create the failure scenarios.
+
+### 06 / Timeline
+
+Shows the sequence of important system and operator events.
+
+This is useful when investigating a failure because it answers:
+
+> **What happened, when did it happen, and what did NEXUS do about it?**
+
+---
+
+# Design Principle
+
+The main idea behind NEXUS is:
+
+> **Failures should not be hidden. They should be detected, handled, recorded, and clearly shown to the operator.**
+
+NEXUS therefore focuses not only on the successful path:
+
+```text
+Job → Worker → Completed
+```
+
+but also on the failure paths:
+
+```text
+Worker Failure → Detection → Recovery
+```
+
+```text
+Duplicate Delivery → Detection → No Duplicate Work
+```
+
+```text
+Bad Release → Degradation → Rollback
+```
+
+```text
+Cache Problem → Detection → Repair / Degradation
+```
+
+```text
+Dependency Failure → Detection → Honest Degraded State
+```
+
+```text
+Backlog → Controlled Recovery → Normal Processing
+```
